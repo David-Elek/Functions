@@ -1,6 +1,7 @@
 semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F, aic=F,
                     clipboard=T, type = "robust", srmr.type = "srmr", output="text",
                     modelnames=NULL, rmsea.ci.level = 0.90,
+                    nested = F, nested.method = "default", rmsea.d = T,
                     sep = "\t", dec=",") {
   ## fit: a fitted lavaan model, or a (optionally named) list of fitted lavaan models
   ## type: "robust" (default), "scaled" or "standard"
@@ -20,6 +21,21 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
   ##   srmr_mplus, srmr_mplus_nomean, crmr, crmr_nomean
   ##   (note: srmr_mplus is NA for models with ordered indicators)
   ## rmsea.ci.level: level of the RMSEA confidence interval (default 0.90)
+  ## nested: if TRUE (and fit is a list of 2+ models), each model is compared with
+  ##   the PREVIOUS model in the list (e.g., configural -> metric -> scalar) using
+  ##   lavaan::lavTestLRT(). Reported: chi2 difference test (dx2, ddf, p) and, if
+  ##   rmsea.d = TRUE, RMSEA_D with CI (Savalei, Brace, & Fouladi, 2023).
+  ##   - With type = "robust"/"scaled" and robust estimators, the scaled difference
+  ##     test is used (method chosen by nested.method; lavaan's "default" is
+  ##     Satorra-Bentler 2001 for MLM/MLR, Satorra 2000 for WLSMV). RMSEA_D uses
+  ##     the Satorra-Bentler (2001) scaling factor, as lavTestLRT() itself does.
+  ##   - With type = "standard", the unscaled (standard) difference test is used.
+  ##   - RMSEA_D is NA for models with missing = "ml"/FIML (lavaan does not
+  ##     provide it there) or when the scaling factor cannot be computed (e.g.,
+  ##     ordered data with a scaled-shifted test).
+  ## nested.method: passed to lavTestLRT(method = ...): "default",
+  ##   "satorra.bentler.2001", "satorra.bentler.2010", "satorra.2000", "standard"
+  ## rmsea.d: report RMSEA_D (with CI at rmsea.ci.level) when nested = TRUE
   ## output: "text" or "table"
   ## modelnames: optional character vector of model names (otherwise taken from
   ##   names(fit), or from the call)
@@ -38,6 +54,7 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
     stop("'fit' must be a fitted lavaan model or a list of fitted lavaan models.")
   }
   models <- length(fits)
+  if (nested && models < 2) stop("nested = TRUE needs a list of at least two models.")
 
   ## model names
   if (!is.null(modelnames)) {
@@ -81,9 +98,7 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
     has.scaled <- !is.na(getv(fm, "chisq.scaled"))
     t <- type
     if (t != "standard" && !has.scaled) {
-      message(model.names[i], ": no scaled test statistic available (estimator = ",
-              lavaan::lavInspect(fits[[i]], "options")$estimator,
-              "); standard fit statistics are reported.")
+      no.scaled <<- c(no.scaled, model.names[i])
       t <- "standard"
     }
     sfx <- switch(t, standard = "", scaled = ".scaled", robust = ".robust")
@@ -108,6 +123,7 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
     list(x2 = x2.n, idx = idx, type = t)
   }
 
+  no.scaled <- character(0)
   vals <- lapply(seq_len(models), function(i) {
     fm <- fitvalue[[i]]
     p <- pick(fm, i)
@@ -120,6 +136,71 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
       srmr = getv(fm, srmr.n), bic = getv(fm, "bic"), aic = getv(fm, "aic"),
       rmsea.ci.level = getv(fm, "rmsea.ci.level"))
   })
+  if (length(no.scaled) > 0) {
+    message("No scaled test statistic available (e.g., estimator = \"ML\"); standard fit ",
+            "statistics are reported for: ", paste(no.scaled, collapse = ", "))
+  }
+
+  ## nested model comparisons (model i vs. model i-1)
+  rmsea.d.ci <- function(x2, df, n, g, c.hat, level) {
+    ## CI for RMSEA_D, same algorithm as lavaan's RMSEA CI (x2 = scaled difference)
+    if (!is.finite(x2) || !is.finite(df) || df < 1 || !is.finite(c.hat)) return(c(NA, NA))
+    lo.p <- (1 - level) / 2; up.p <- 1 - lo.p
+    f.low <- function(l) pchisq(x2, df, ncp = l) - up.p
+    f.up <- function(l) pchisq(x2, df, ncp = l) - lo.p
+    lam.l <- if (f.low(0) < 0) 0 else
+      tryCatch(uniroot(f.low, c(0, x2))$root, error = function(e) NA)
+    n.max <- max(n, x2 * 4)
+    lam.u <- if (f.up(n.max) > 0 || f.up(0) < 0) 0 else
+      tryCatch(uniroot(f.up, c(0, n.max))$root, error = function(e) NA)
+    sqrt(c.hat * c(lam.l, lam.u) / (n * df)) * sqrt(g)
+  }
+
+  nest <- NULL
+  if (nested) {
+    lrt.method <- if (type == "standard") "standard" else nested.method
+    nest <- lapply(seq_len(models), function(i) {
+      out <- c(dchisq = NA, ddf = NA, dpvalue = NA,
+               rmsea.d = NA, rmsea.d.ci.lower = NA, rmsea.d.ci.upper = NA)
+      if (i == 1) return(out)
+      m0 <- fits[[i - 1]]; m1 <- fits[[i]]
+      res <- lavaan::lavTestLRT(m0, m1, method = lrt.method)
+      out[c("dchisq", "ddf", "dpvalue")] <-
+        unlist(res[2, c("Chisq diff", "Df diff", "Pr(>Chisq)")])
+      if (rmsea.d) {
+        opts <- lavaan::lavInspect(m1, "options")
+        if (opts$missing != "listwise") {
+          message(model.names[i], ": RMSEA_D not available for missing = '", opts$missing, "'.")
+          return(out)
+        }
+        n <- lavaan::lavInspect(m1, "ntotal"); g <- lavaan::lavInspect(m1, "ngroups")
+        ## unscaled (standard) chi2 difference
+        d.std <- abs(res[2, "Chisq"] - res[1, "Chisq"]); d.df <- abs(res[2, "Df"] - res[1, "Df"])
+        c.hat <- 1
+        scaled.fit <- !is.na(getv(fitvalue[[i]], "chisq.scaled"))
+        if (type != "standard" && scaled.fit) {
+          ## Satorra-Bentler (2001) scaling factor of the difference test
+          sb <- tryCatch(suppressWarnings(
+            lavaan::lavTestLRT(m0, m1, method = "satorra.bentler.2001")),
+            error = function(e) NULL)
+          ## (lavaan falls back to an unscaled test, scaled = FALSE, if it fails)
+          sb.ok <- !is.null(sb) && !identical(attr(sb, "scaled"), FALSE)
+          sb.d <- if (sb.ok) sb[2, "Chisq diff"] else NA
+          c.hat <- if (is.finite(sb.d) && sb.d > 0) d.std / sb.d else NA
+          if (!is.finite(c.hat) || c.hat <= 0) {
+            message(model.names[i], ": robust RMSEA_D could not be computed ",
+                    "(no valid Satorra-Bentler scaling factor).")
+            return(out)
+          }
+        }
+        out[["rmsea.d"]] <- if (d.df > 0)
+          sqrt(max(0, (d.std / n) / d.df - c.hat / n)) * sqrt(g) else NA
+        out[c("rmsea.d.ci.lower", "rmsea.d.ci.upper")] <-
+          rmsea.d.ci(d.std / c.hat, d.df, n, g, c.hat, rmsea.ci.level)
+      }
+      out
+    })
+  }
 
   ## copy to clipboard (Windows, macOS; X11 needs xclip)
   to.clipboard <- function(writer) {
@@ -161,6 +242,18 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
         parts <- c(parts, r)
       }
       if (srmr) parts <- c(parts, paste0("SRMR = ", fmt(v[["srmr"]], 3)))
+      if (nested && i > 1) {
+        d <- nest[[i]]
+        p.txt <- if (is.na(d[["dpvalue"]])) "= NA" else if (d[["dpvalue"]] < .001) "< 0.001" else
+          paste0("= ", fmt(d[["dpvalue"]], 3))
+        parts <- c(parts, paste0("dx2(", d[["ddf"]], ") = ", fmt(d[["dchisq"]], 1), ", p ", p.txt))
+        if (rmsea.d) {
+          parts <- c(parts, paste0("RMSEA_D = ", fmt(d[["rmsea.d"]], 3), " with ",
+                                   round(100 * rmsea.ci.level), "% CI = [",
+                                   fmt(d[["rmsea.d.ci.lower"]], 3), ", ",
+                                   fmt(d[["rmsea.d.ci.upper"]], 3), "]"))
+        }
+      }
       paste(parts, collapse = ", ")
     }, character(1))
     result <- paste(lines, collapse = "\n")
@@ -193,6 +286,17 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
       }
     }
     if (srmr) cols$SRMR <- round(V[, "srmr"], 3)
+    if (nested) {
+      N <- do.call(rbind, nest)
+      cols$dx2 <- round(N[, "dchisq"], 1)
+      cols$ddf <- N[, "ddf"]
+      cols$dp <- round(N[, "dpvalue"], 3)
+      if (rmsea.d) {
+        cols$RMSEA_D <- round(N[, "rmsea.d"], 3)
+        cols$D.lower <- round(N[, "rmsea.d.ci.lower"], 3)
+        cols$D.upper <- round(N[, "rmsea.d.ci.upper"], 3)
+      }
+    }
     if (length(cols) == 0) stop("No fit measures selected.")
     result <- do.call(cbind, cols)
     rownames(result) <- model.names
