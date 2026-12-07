@@ -1,7 +1,7 @@
 semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F, aic=F,
                     clipboard=T, type = "robust", srmr.type = "srmr", output="text",
                     modelnames=NULL, rmsea.ci.level = 0.90,
-                    nested = F, nested.method = "default", rmsea.d = T,
+                    nested = F, nested.method = "default", rmsea.d = T, afi.diff = F,
                     sep = "\t", dec=",") {
   ## fit: a fitted lavaan model, or a (optionally named) list of fitted lavaan models
   ## type: "robust" (default), "scaled" or "standard"
@@ -36,6 +36,11 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
   ## nested.method: passed to lavTestLRT(method = ...): "default",
   ##   "satorra.bentler.2001", "satorra.bentler.2010", "satorra.2000", "standard"
   ## rmsea.d: report RMSEA_D (with CI at rmsea.ci.level) when nested = TRUE
+  ## afi.diff: if TRUE (and fit is a list of 2+ models), report the change in each
+  ##   requested fit index (CFI, TLI, RMSEA, SRMR) relative to the PREVIOUS model in
+  ##   the list, computed as model i - model i-1 (e.g., dCFI = CFI_metric -
+  ##   CFI_configural; a drop in CFI is negative, a rise in RMSEA positive), from
+  ##   unrounded values. Independent of 'nested' (can be used with or without it).
   ## output: "text" or "table"
   ## modelnames: optional character vector of model names (otherwise taken from
   ##   names(fit), or from the call)
@@ -55,6 +60,7 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
   }
   models <- length(fits)
   if (nested && models < 2) stop("nested = TRUE needs a list of at least two models.")
+  if (afi.diff && models < 2) stop("afi.diff = TRUE needs a list of at least two models.")
 
   ## model names
   if (!is.null(modelnames)) {
@@ -139,6 +145,14 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
   if (length(no.scaled) > 0) {
     message("No scaled test statistic available (e.g., estimator = \"ML\"); standard fit ",
             "statistics are reported for: ", paste(no.scaled, collapse = ", "))
+  }
+
+  ## change in fit indices relative to the previous model (model i - model i-1)
+  afi.d <- NULL
+  if (afi.diff) {
+    A <- do.call(rbind, vals)[, c("cfi", "tli", "rmsea", "srmr"), drop = FALSE]
+    afi.d <- rbind(NA, A[-1, , drop = FALSE] - A[-models, , drop = FALSE])
+    rownames(afi.d) <- NULL
   }
 
   ## nested model comparisons (model i vs. model i-1)
@@ -231,17 +245,23 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
       }
       if (bic) parts <- c(parts, paste0("BIC = ", fmt(v[["bic"]], 1)))
       if (aic) parts <- c(parts, paste0("AIC = ", fmt(v[["aic"]], 1)))
-      if (cfi) parts <- c(parts, paste0("CFI = ", fmt(v[["cfi"]], 3)))
-      if (tli) parts <- c(parts, paste0("TLI = ", fmt(v[["tli"]], 3)))
+      ## " (dCFI = -0.012)" etc. for models after the first
+      dtxt <- function(k, lab) {
+        if (!afi.diff || i == 1) return("")
+        x <- afi.d[i, k]
+        paste0(" (d", lab, " = ", if (!is.na(x) && x > 0) "+" else "", fmt(x, 3), ")")
+      }
+      if (cfi) parts <- c(parts, paste0("CFI = ", fmt(v[["cfi"]], 3), dtxt("cfi", "CFI")))
+      if (tli) parts <- c(parts, paste0("TLI = ", fmt(v[["tli"]], 3), dtxt("tli", "TLI")))
       if (rmsea) {
         r <- paste0("RMSEA = ", fmt(v[["rmsea"]], 3))
         if (rmsea.ci) {
           r <- paste0(r, " with ", round(100 * v[["rmsea.ci.level"]]), "% CI = [",
                       fmt(v[["rmsea.ci.lower"]], 3), ", ", fmt(v[["rmsea.ci.upper"]], 3), "]")
         }
-        parts <- c(parts, r)
+        parts <- c(parts, paste0(r, dtxt("rmsea", "RMSEA")))
       }
-      if (srmr) parts <- c(parts, paste0("SRMR = ", fmt(v[["srmr"]], 3)))
+      if (srmr) parts <- c(parts, paste0("SRMR = ", fmt(v[["srmr"]], 3), dtxt("srmr", "SRMR")))
       if (nested && i > 1) {
         d <- nest[[i]]
         p.txt <- if (is.na(d[["dpvalue"]])) "= NA" else if (d[["dpvalue"]] < .001) "< 0.001" else
@@ -276,16 +296,26 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
     }
     if (bic) cols$BIC <- round(V[, "bic"], 1)
     if (aic) cols$AIC <- round(V[, "aic"], 1)
-    if (cfi) cols$CFI <- round(V[, "cfi"], 3)
-    if (tli) cols$TLI <- round(V[, "tli"], 3)
+    if (cfi) {
+      cols$CFI <- round(V[, "cfi"], 3)
+      if (afi.diff) cols$dCFI <- round(afi.d[, "cfi"], 3)
+    }
+    if (tli) {
+      cols$TLI <- round(V[, "tli"], 3)
+      if (afi.diff) cols$dTLI <- round(afi.d[, "tli"], 3)
+    }
     if (rmsea) {
       cols$RMSEA <- round(V[, "rmsea"], 3)
       if (rmsea.ci) {
         cols$lower <- round(V[, "rmsea.ci.lower"], 3)
         cols$upper <- round(V[, "rmsea.ci.upper"], 3)
       }
+      if (afi.diff) cols$dRMSEA <- round(afi.d[, "rmsea"], 3)
     }
-    if (srmr) cols$SRMR <- round(V[, "srmr"], 3)
+    if (srmr) {
+      cols$SRMR <- round(V[, "srmr"], 3)
+      if (afi.diff) cols$dSRMR <- round(afi.d[, "srmr"], 3)
+    }
     if (nested) {
       N <- do.call(rbind, nest)
       cols$dx2 <- round(N[, "dchisq"], 1)
