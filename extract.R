@@ -75,6 +75,7 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
   ##   names(fit), or from the call)
 
   type <- match.arg(type, c("robust", "scaled", "standard"))
+  caller.env <- parent.frame()  # where the models' calls can be evaluated (perm = TRUE)
   output <- match.arg(output, c("text", "table"))
 
   ## notes are collected and printed once, as one message block, before the output
@@ -140,9 +141,11 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
   get.fm <- function(f) {
     if (utils::packageVersion("lavaan") >= "0.7") {
       lavaan::fitMeasures(f, fit_measures = list(fit_measures = "all",
-                                                 rmsea_ci_level = rmsea.ci.level))
+                                                 rmsea_ci_level = rmsea.ci.level,
+                                                 robust = type == "robust"))
     } else {
-      lavaan::fitMeasures(f, fm.args = list(rmsea.ci.level = rmsea.ci.level))
+      lavaan::fitMeasures(f, fm.args = list(rmsea.ci.level = rmsea.ci.level,
+                                            robust = type == "robust"))
     }
   }
   fm.warn <- vector("list", models)
@@ -194,7 +197,7 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
   }
   ## other fitMeasures() warnings: once each
   other.warn <- lapply(seq_len(models), function(i) {
-    if (rob.warn[i]) grep("robust", fm.warn[[i]], value = TRUE, invert = TRUE) else fm.warn[[i]]
+    if (rob.warn[i] || type != "robust") grep("robust", fm.warn[[i]], value = TRUE, invert = TRUE) else fm.warn[[i]]
   })
   warn.once(other.warn, model.names, "fitMeasures()")
 
@@ -408,10 +411,29 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
         cl <- parallel::makePSOCKcluster(ncpus)
         on.exit(parallel::stopCluster(cl), add = TRUE)
       }
+      ## permuteMeasEq() refits the models with lavaan::update(), which re-evaluates
+      ## each model's original call. On parallel workers, objects from the user's
+      ## session used in that call (e.g., model = as.character(syntax), ordered = vars)
+      ## do not exist, so every refit fails. Insert their values into the call instead.
+      inline.call <- function(f) {
+        cl0 <- f@call
+        for (a in setdiff(names(cl0)[-1], c("", "data"))) {
+          v <- tryCatch(eval(cl0[[a]], caller.env), error = function(e) e)
+          if (inherits(v, "error")) {
+            if (a == "model") {  # syntax not reachable: use the parameter table
+              v <- lavaan::parTable(f); v$est <- NULL; v$se <- NULL
+            } else next
+          }
+          if (!is.null(v)) cl0[[a]] <- v
+        }
+        f@call <- cl0
+        f
+      }
+      perm.fits <- lapply(fits, inline.call)
       perm.res <- lapply(2:models, function(i) {
-        con <- fits[[i]]; uncon <- fits[[i - 1]]
+        con <- perm.fits[[i]]; uncon <- perm.fits[[i - 1]]
         pm <- function(...) semTools::permuteMeasEq(con = con, uncon = uncon, ...)
-        withCallingHandlers(
+        tryCatch(withCallingHandlers(
           do.call(pm, c(list(nPermute = nPermute, modelType = "mgcfa",
                              AFIs = unname(afis[[i - 1]]),
                              showProgress = parallelType == "none" && interactive(),
@@ -420,6 +442,11 @@ semtext <- function(fit, x2=T, cfi=F, tli=T, rmsea=T, rmsea.ci=T, srmr=T, bic=F,
           ## semTools' long notice about RNGkind (repeated per comparison)
           message = function(m) {
             if (grepl("RNGkind", conditionMessage(m))) invokeRestart("muffleMessage")
+          }), error = function(e) {
+            stop("semTools::permuteMeasEq() failed for ", pair.names[i - 1], ": ",
+                 conditionMessage(e), "\nIf the error mentions 'out0', refitting the ",
+                 "models to permuted data failed (try parallelType = \"none\" to see why).",
+                 call. = FALSE)
           })
       })
       el <- difftime(Sys.time(), t0, units = "mins")
